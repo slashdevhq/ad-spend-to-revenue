@@ -80,7 +80,7 @@
   function start(options) {
     started = true;
     if (options && options.paidMediums) {
-      paidMediums = options.paidMediums.map(function (name) { return name.toLowerCase(); });
+      paidMediums = [].concat(options.paidMediums).map(function (name) { return String(name).trim().toLowerCase(); });
     }
     var data = read();
     if (!Object.keys(data).length) data = memory; // the browser blocks storage

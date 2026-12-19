@@ -3,7 +3,7 @@
 -- run.py checks every column that ends in _at.
 
 CREATE TABLE campaigns (
-    campaign_id   TEXT PRIMARY KEY,
+    campaign_id   TEXT PRIMARY KEY NOT NULL,
     platform      TEXT NOT NULL CHECK (platform IN ('google', 'meta', 'other')),
     campaign_name TEXT NOT NULL UNIQUE
 );

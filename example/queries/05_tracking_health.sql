@@ -2,6 +2,7 @@
 --
 -- Only the click ID of the campaign's own platform counts: gclid, gbraid or wbraid for Google,
 -- fbclid or a Meta lead ID for Meta. Always uses the last ad, because that is what is sent back.
+-- Campaigns on other platforms always show 0, because no click ID is kept for them.
 -- A falling share usually means a broken redirect or a new form without the hidden fields.
 WITH paid AS (
     SELECT c.campaign_name AS campaign, l.ad_consent,
