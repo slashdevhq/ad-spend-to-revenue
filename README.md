@@ -266,7 +266,7 @@ Those two limits are the lesson. If you export once a quarter, most of your resu
 3. Run the report there. The result is one row per campaign: spend, inquiries, kept visits, revenue.
 4. Change your budgets by hand from that table. Nothing about a patient leaves your systems.
 
-Keep totals private when a group is very small, because one patient can be recognizable. Ask your privacy lawyer before adding any tracking script, including the one in this repo, to pages about care or booking. Our page on [eClinicalWorks marketing attribution](https://slashdev.io/eclinicalworks-marketing-attribution) covers the kept-visit side.
+Keep totals private when a group is very small, because one patient can be recognizable. Ask your privacy lawyer before adding any tracking script, including the one in this repo, to pages about care or booking. Our page on [patient value by marketing channel](https://slashdev.io/healthcare/patient-ltv-attribution-physician-groups) covers the kept-visit side.
 
 This is general information, not legal advice.
 
@@ -350,8 +350,7 @@ python3 -m unittest discover -s send_back
 |---|---|
 | To see which ads bring in revenue | [Ad revenue attribution](https://slashdev.io/ad-revenue-attribution) |
 | Your CRM connected to the rest of the business | [CRM integration](https://slashdev.io/crm-integration) |
-| Lead qualification and marketing automation | [AI marketing engineering](https://slashdev.io/ai-marketing-engineering) |
-| A CRM built around how you sell | [Custom CRM development](https://slashdev.io/custom-crm-development) |
+| A CRM built around how you sell | [Custom CRM or Salesforce: costs over three years](https://slashdev.io/playbooks/custom-crm-vs-salesforce-3-year-tco) |
 
 Want help with your own setup? **[Book a call](https://slashdev.io/book)**.
 
