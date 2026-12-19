@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Click ID capture demo</title>
+<!--
+  Serve this folder, then open the page as if you had clicked an ad:
+    python3 -m http.server 8321 --bind 127.0.0.1 -d capture
+    http://127.0.0.1:8321/demo.html?gclid=DEMO-gclid-0001&utm_source=google&utm_campaign=demo
+-->
+<script src="attribution.js"></script>
+<h1>Click ID capture demo</h1>
+<p>
+  <button onclick="AdAttribution.start(); show()">Accept ad cookies</button>
+  <button onclick="AdAttribution.forget(); show()">Withdraw consent</button>
+  <a href="demo.html">Go to another page</a>
+</p>
+<form>
+  <input name="email" type="email" placeholder="you@example.com">
+  <input type="hidden" name="gclid" data-ad-field="click.gclid">
+  <input type="hidden" name="gbraid" data-ad-field="click.gbraid">
+  <input type="hidden" name="wbraid" data-ad-field="click.wbraid">
+  <input type="hidden" name="fbclid" data-ad-field="click.fbclid">
+  <input type="hidden" name="clicked_at" data-ad-field="click.at">
+  <input type="hidden" name="first_campaign" data-ad-field="first.utm_campaign">
+  <input type="hidden" name="last_campaign" data-ad-field="last.utm_campaign">
+</form>
+<p>What the hidden fields hold right now:</p>
+<pre id="out"></pre>
+<script>
+  function show() {
+    document.getElementById("out").textContent = Array.from(document.querySelectorAll("[data-ad-field]"))
+      .map(function (i) { return i.name + ": " + (i.value || "(empty)"); }).join("\n");
+  }
+  show();
+</script>
+</html>

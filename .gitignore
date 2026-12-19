@@ -1,0 +1,9 @@
+__pycache__/
+
+# Real exports hold contact details. Only the made-up demo CSVs may be committed.
+*.csv
+!example/data/*.csv
+send_back/out/
+
+.env*
+.DS_Store

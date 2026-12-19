@@ -1,0 +1,243 @@
+"""Build the conversion files for Google Ads and Meta. DRY RUN ONLY: this never sends anything.
+
+    python3 send_back/build.py                 use the made-up demo data
+    python3 send_back/build.py --csv my_folder --no-sensitive-data
+    python3 send_back/build.py --sent sent.csv     skip events you already sent
+
+It writes JSON files to send_back/out/ and lists every event it left out, with the reason.
+There is no network code in this folder, and the account IDs are placeholders.
+
+Google: the Data Manager API request body (events:ingest), with validateOnly set to true.
+        https://developers.google.com/data-manager/api/devguides/events/google-ads/offline/send-events
+Meta:   the Conversions API request body.
+        https://developers.facebook.com/docs/marketing-api/conversions-api/using-the-api
+"""
+import argparse
+import csv
+import json
+import sys
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE.parent / "example"))
+import make_data  # noqa: E402
+import run  # noqa: E402
+from normalize import google_email, google_phone, hashed, meta_email, meta_phone  # noqa: E402
+
+GOOGLE_MAX_EVENTS, META_MAX_EVENTS = 2000, 1000  # per request
+CLICK_ID_DAYS = 90     # Google: no import later than this after the click
+CONTACT_DAYS = 63      # Google: the same, when matching on email or phone
+CLICK_TOO_NEW = timedelta(hours=6)  # Google: the click is not processed yet
+META_DAYS = 7          # Meta: one older event makes it reject the whole request
+
+
+def find_events(db):
+    """Two events per lead at most: it was qualified, and each deal that was won."""
+    leads = {row["lead_id"]: dict(row) for row in db.execute(
+        "SELECT l.*, c.platform FROM leads l LEFT JOIN campaigns c ON c.campaign_id = l.last_campaign_id")}
+    events = [{"kind": "qualified_lead", "id": f"{lead['lead_id']}-qualified", "at": lead["qualified_at"],
+               "value": None, "currency": None, "lead": lead}
+              for lead in leads.values() if lead["qualified_at"]]
+    for deal in db.execute("SELECT * FROM deals WHERE status = 'won'"):
+        events.append({"kind": "won_deal", "id": f"{deal['deal_id']}-won", "at": deal["closed_at"],
+                       "value": deal["value"], "currency": deal["currency"], "lead": leads[deal["lead_id"]]})
+    for event in events:
+        event["time"] = parse(event["at"])
+        clicked = event["lead"]["clicked_at"]
+        event["clicked"] = parse(clicked) if clicked else None
+    return sorted(events, key=lambda e: (e["time"], e["id"]))
+
+
+def parse(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def platform_of(lead):
+    """Send a result only to the platform whose ad was clicked. None means no ad was involved."""
+    if lead["gclid"] or lead["gbraid"] or lead["wbraid"]:
+        return "google"
+    if lead["fbclid"] or lead["meta_lead_id"]:
+        return "meta"
+    return lead["platform"]  # the click ID was lost, but the campaign is known
+
+
+def google_event(event, now, country_code="1"):
+    """Return (payload, None) or (None, reason it was left out)."""
+    lead, clicked = event["lead"], event["clicked"]
+    if not clicked:
+        return None, "no click time"
+    if event["time"] <= clicked:
+        return None, "conversion is not after the click"
+    if now - clicked < CLICK_TOO_NEW:
+        return None, "click is under 6 hours old, try later"
+    click_ids = {name: lead[name] for name in ("gclid", "gbraid", "wbraid") if lead[name]}
+    contact = [("emailAddress", hashed(google_email(lead["email"]))),
+               ("phoneNumber", hashed(google_phone(lead["phone"], country_code)))]
+    contact = [{name: value} for name, value in contact if value]
+    if now - clicked > timedelta(days=CLICK_ID_DAYS):
+        return None, "more than 90 days since the click"
+    if now - clicked > timedelta(days=CONTACT_DAYS):
+        contact = []  # too late to match on contact details, so do not send them
+        if not click_ids:
+            return None, "no click ID, and more than 63 days since the click"
+    if not click_ids and not contact:
+        return None, "nothing to match on"
+    payload = {
+        "destinationReferences": [event["kind"]],
+        "transactionId": event["id"],
+        "eventTimestamp": event["time"].isoformat(timespec="seconds"),
+        "eventSource": "OTHER",
+    }
+    if click_ids:
+        payload["adIdentifiers"] = click_ids
+    if contact:
+        payload["userData"] = {"userIdentifiers": contact}
+    if event["value"] is not None:
+        payload.update(conversionValue=event["value"], currency=event["currency"])
+    return payload, None
+
+
+def meta_event(event, now, country_code="1"):
+    """Return (payload, None) or (None, reason it was left out)."""
+    lead, won = event["lead"], event["kind"] == "won_deal"
+    if now - event["time"] > timedelta(days=META_DAYS):
+        return None, "event is more than 7 days old"
+    if lead["fbclid"] and not event["clicked"]:
+        return None, "no click time"
+    user = {}
+    if lead["meta_lead_id"]:
+        user["lead_id"] = int(lead["meta_lead_id"])
+    if lead["fbclid"]:  # version.subdomainIndex.creationTime in milliseconds.fbclid, not hashed
+        user["fbc"] = f"fb.1.{int(event['clicked'].timestamp() * 1000)}.{lead['fbclid']}"
+    for name, value in (("em", hashed(meta_email(lead["email"]))),
+                        ("ph", hashed(meta_phone(lead["phone"], country_code)))):
+        if value:
+            user[name] = [value]
+    if not user:
+        return None, "nothing to match on"
+    custom = {}
+    if event["value"] is not None:
+        custom.update(value=event["value"], currency=event["currency"])
+    if lead["meta_lead_id"]:  # Meta's layout for leads from its own instant forms
+        name, source = ("Won deal" if won else "Qualified lead"), "system_generated"
+        custom.update(event_source="crm", lead_event_source="Example CRM")
+    else:
+        name, source = ("Purchase" if won else "QualifiedLead"), "other"
+    payload = {"event_name": name, "event_time": int(event["time"].timestamp()), "event_id": event["id"],
+               "action_source": source, "user_data": user}
+    if custom:
+        payload["custom_data"] = custom
+    return payload, None
+
+
+def build(events, now, sent=frozenset(), country_code="1"):
+    """Return {"google": [...], "meta": [...]} and a count of (platform, reason) for the rest."""
+    ready, left_out = {"google": [], "meta": []}, Counter()
+    for event in events:
+        platform = platform_of(event["lead"])
+        if platform not in ready:
+            left_out["neither", "not from a Google or Meta ad"] += 1
+        elif event["lead"]["ad_consent"] != "granted":
+            left_out[platform, "no ad consent on record"] += 1
+        elif event["time"] > now:
+            left_out[platform, "dated in the future"] += 1
+        elif (platform, event["id"]) in sent:
+            left_out[platform, "already sent"] += 1
+        else:
+            make = google_event if platform == "google" else meta_event
+            payload, reason = make(event, now, country_code)
+            if payload:
+                ready[platform].append(payload)
+            else:
+                left_out[platform, reason] += 1
+    return ready, left_out
+
+
+def google_requests(events):
+    account = {"accountType": "GOOGLE_ADS", "accountId": "REPLACE_WITH_CUSTOMER_ID"}
+    destinations = [{"reference": kind, "operatingAccount": account, "loginAccount": account,
+                     "productDestinationId": f"REPLACE_WITH_{kind.upper()}_CONVERSION_ACTION_ID"}
+                    for kind in ("qualified_lead", "won_deal")]
+    # Only leads with ad consent on record get this far. See build().
+    consent = {"adUserData": "CONSENT_GRANTED", "adPersonalization": "CONSENT_GRANTED"}
+    return [{"destinations": destinations, "encoding": "HEX", "consent": consent,
+             "events": batch, "validateOnly": True} for batch in batches(events, GOOGLE_MAX_EVENTS)]
+
+
+def meta_requests(events):
+    return [{"data": batch} for batch in batches(events, META_MAX_EVENTS)]
+
+
+def batches(items, size):
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
+def read_sent(path):
+    """A CSV with the columns platform,event_id that your real sender adds to after each success."""
+    if not path:
+        return frozenset()
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            return frozenset((row["platform"].strip(), row["event_id"].strip()) for row in csv.DictReader(f))
+    except (OSError, KeyError) as error:
+        raise run.DataError(f"{path} needs the columns platform,event_id ({error!r})") from None
+
+
+def write(out, name, requests):
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob(f"{name}_*.json"):
+        old.unlink()
+    for number, request in enumerate(requests, 1):
+        path = out / f"{name}_{number}.json"
+        path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+        print(f"  wrote {path.name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build conversion files for Google Ads and Meta. Never sends.")
+    parser.add_argument("--csv", metavar="FOLDER", default=run.DEMO, help="folder with your own four CSV files")
+    parser.add_argument("--now", help="pretend it is this time, such as 2026-12-01T09:00:00-05:00")
+    parser.add_argument("--sent", metavar="FILE", help="CSV of events already sent: platform,event_id")
+    parser.add_argument("--country-code", default="1", help="1 reads 10-digit numbers as US or Canadian (default). "
+                        "Any other value: only numbers that start with + are used")
+    parser.add_argument("--out", metavar="FOLDER", default=HERE / "out")
+    parser.add_argument("--no-sensitive-data", action="store_true",
+                        help="confirm your files hold no health or other sensitive data")
+    args = parser.parse_args()
+    demo = Path(args.csv) == run.DEMO
+    if not demo and not args.no_sensitive_data:
+        sys.exit("Stop. Google and Meta do not allow health and other sensitive data in these uploads.\n"
+                 "If you run a clinic, use example/run.py and report totals on your own side instead.\n"
+                 "Otherwise, check your files and run again with --no-sensitive-data.")
+    try:
+        now = parse(args.now) if args.now else make_data.NOW if demo else datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ValueError("it has no time zone")
+        sent = read_sent(args.sent)
+        events = find_events(run.load(args.csv))
+    except ValueError as error:
+        sys.exit(f"--now is not usable: {error}")
+    except run.DataError as error:
+        sys.exit(f"Could not load the data. {error}")
+
+    ready, left_out = build(events, now, sent, args.country_code)
+    print("DRY RUN. Nothing is sent. " + ("Demo data, all made up." if demo else ""))
+    print(f"As of {now.isoformat(timespec='minutes')}: {len(events)} qualified leads and won deals found.\n")
+    for platform, requests in (("google", google_requests(ready["google"])), ("meta", meta_requests(ready["meta"]))):
+        print(f"{platform.title()}: {len(ready[platform])} ready")
+        write(Path(args.out), platform, requests)
+        for (where, reason), count in sorted(left_out.items()):
+            if where == platform:
+                print(f"  left out {count:>4}  {reason}")
+        print()
+    print(f"Neither: {left_out['neither', 'not from a Google or Meta ad']} left out, not from a Google or Meta ad\n")
+    for platform in ("google", "meta"):
+        if ready[platform]:
+            sample = max(ready[platform], key=lambda e: "-won" in str(e))  # a won deal, if there is one
+            print(f"Example {platform.title()} event:\n{json.dumps(sample, indent=2)}\n")
+
+
+if __name__ == "__main__":
+    main()
