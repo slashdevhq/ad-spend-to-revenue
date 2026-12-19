@@ -2,7 +2,12 @@
  * Remembers which ad a visitor came from and fills hidden form fields with it.
  * No dependencies, no network calls, no cookies.
  *
- * NOTHING happens until your consent tool calls AdAttribution.start().
+ * NOTHING is read or saved until your consent tool calls AdAttribution.start().
+ *
+ * What it saves, in this browser only, under the localStorage key "ad_attribution":
+ *   first, last          the first and latest visit that had a click ID or UTM tag
+ *   first_click, click   the first and latest visit that had a click ID, so an ad click
+ * Each holds the time, the click IDs and the five UTM tags. Never the page address.
  *
  *   AdAttribution.start()          consent given: read the URL, save it, fill the forms
  *   AdAttribution.forget()         consent withdrawn: delete it and empty the fields
@@ -18,13 +23,15 @@
   var DAYS = 90; // Google keeps a GCLID for 90 days, so an older one is no use.
   var CLICK_IDS = ["gclid", "gbraid", "wbraid", "fbclid"];
   var UTMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
+  var TOUCHES = ["first", "last", "first_click", "click"];
   var started = false;
+  var memory = {}; // what the form fields are filled from
 
   function read() {
     var saved;
     try { saved = JSON.parse(root.localStorage.getItem(KEY)); } catch (e) { /* blocked or damaged */ }
     var fresh = {};
-    ["first", "last", "click"].forEach(function (name) {
+    TOUCHES.forEach(function (name) {
       var touch = saved && saved[name];
       var age = touch ? Date.now() - Date.parse(touch.at) : NaN;
       if (age >= 0 && age < DAYS * 864e5) fresh[name] = touch;
@@ -43,38 +50,44 @@
     });
     UTMS.forEach(function (name) {
       var value = (params.get(name) || "").trim().slice(0, 200);
-      if (value) touch[name] = value;
+      if (value && !/@|%40/.test(value)) touch[name] = value; // an email does not belong here
     });
     if (!Object.keys(touch).length) return null;
-    touch.page = root.location.origin + root.location.pathname; // no query: it can hold personal data
     touch.at = new Date().toISOString();
     return touch;
   }
 
-  function sameVisit(a, b) {
-    return CLICK_IDS.concat(UTMS).every(function (name) { return a[name] === b[name]; });
+  function same(names, a, b) {
+    return names.every(function (name) { return a[name] === b[name]; });
   }
 
   function hasClickId(touch) {
     return CLICK_IDS.some(function (name) { return touch[name]; });
   }
 
-  var memory = {}; // used when the browser blocks storage
+  // True for a reload, or an old ad link opened again. Neither is a new click.
+  function seenBefore(touch, data) {
+    if (!hasClickId(touch)) return !!data.last && same(CLICK_IDS.concat(UTMS), data.last, touch);
+    return TOUCHES.some(function (name) { return data[name] && same(CLICK_IDS, data[name], touch); });
+  }
 
   function start() {
     started = true;
     var data = read();
-    if (!Object.keys(data).length) data = memory;
+    if (!Object.keys(data).length) data = memory; // the browser blocks storage
     var touch = touchFromUrl();
-    // A page reload is not a new click, so it keeps the original time.
-    if (touch && !(data.last && sameVisit(data.last, touch))) {
-      // Replace a touch as a whole. Mixing two visits would credit an ad that never existed.
+    if (touch && !seenBefore(touch, data)) {
+      // Replace a visit as a whole. Mixing two would credit an ad that never existed.
       data.last = touch;
-      if (!data.first) data.first = touch;
-      if (hasClickId(touch)) data.click = touch; // survives a later email or newsletter visit
+      if (hasClickId(touch)) data.click = touch; // a later newsletter visit does not replace it
     }
+    // Also steps in when the first one has expired: the oldest we still know.
+    data.first = data.first || data.first_click || data.click || data.last;
+    data.first_click = data.first_click || data.click;
     memory = data;
-    try { root.localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) { /* this page only */ }
+    if (data.last || data.click) {
+      try { root.localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) { /* this page only */ }
+    }
     fill();
   }
 
@@ -87,10 +100,14 @@
       });
   }
 
-  function forget() {
+  function clear() {
     memory = {};
     fill();
     started = false;
+  }
+
+  function forget() {
+    clear();
     try { root.localStorage.removeItem(KEY); } catch (e) { /* nothing was saved */ }
   }
 
@@ -107,6 +124,11 @@
 
   // Covers forms that were added to the page after start().
   root.document.addEventListener("submit", function (event) { fill(event.target); }, true);
+
+  // Consent was withdrawn, or the browser data cleared, in another tab.
+  root.addEventListener("storage", function (event) {
+    if (event.key === null || (event.key === KEY && event.newValue === null)) clear();
+  });
 
   root.AdAttribution = { start: start, forget: forget, fill: fill, addTo: addTo };
 })(window);

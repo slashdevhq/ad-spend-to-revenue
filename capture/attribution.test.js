@@ -3,8 +3,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { execFileSync } = require("node:child_process");
 
 const SOURCE = fs.readFileSync(path.join(__dirname, "attribution.js"), "utf8");
 const DAY = 864e5;
@@ -17,6 +19,7 @@ function browser({ blocked = false } = {}) {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   }
+  const tabs = []; // every open page, so one tab can tell the others that storage changed
   const guard = () => { if (blocked) throw new Error("storage is blocked"); };
   return {
     store,
@@ -29,15 +32,19 @@ function browser({ blocked = false } = {}) {
         querySelectorAll: () => inputs,
         addEventListener: (type, fn) => { listeners[type] = fn; },
       };
+      const tell = (newValue) => tabs.filter((t) => t !== window)
+        .forEach((t) => t.onstorage && t.onstorage({ key: "ad_attribution", newValue }));
       const window = {
         document,
+        addEventListener: (type, fn) => { window["on" + type] = fn; },
         location: new URL(href),
         localStorage: {
           getItem: (k) => { guard(); return store.get(k) ?? null; },
-          setItem: (k, v) => { guard(); store.set(k, v); },
-          removeItem: (k) => { guard(); store.delete(k); },
+          setItem: (k, v) => { guard(); store.set(k, v); tell(v); },
+          removeItem: (k) => { guard(); store.delete(k); tell(null); },
         },
       };
+      tabs.push(window);
       vm.runInNewContext(SOURCE, { window, URL, URLSearchParams, Date: FakeDate });
       return {
         ads: window.AdAttribution,
@@ -147,4 +154,115 @@ test("ignores a click ID that is not one, and saves no other part of the URL", (
   const saved = b.store.get("ad_attribution");
   assert.doesNotMatch(saved, /script|lead@example/);
   assert.match(saved, /"utm_source":"x"/);
+});
+
+test("an old ad link opened again keeps its original click time", () => {
+  const b = browser();
+  b.open(AD).ads.start();
+  b.wait(2);
+  b.open("https://example.com/?utm_source=newsletter").ads.start();
+  b.wait(80);
+  const again = b.open(AD, ["click.at", "first_click.at"]);
+  again.ads.start();
+  assert.deepEqual(again.values(),
+    { "click.at": "2026-03-01T12:00:00.000Z", "first_click.at": "2026-03-01T12:00:00.000Z" });
+});
+
+test("reopening the first ad link does not take credit from a later ad", () => {
+  const b = browser();
+  b.open(AD).ads.start();
+  b.wait(3);
+  b.open("https://example.com/?fbclid=Fb_9&utm_campaign=second").ads.start();
+  b.wait(3);
+  const page = b.open(AD, ["first_click.utm_campaign", "click.utm_campaign"]);
+  page.ads.start();
+  assert.deepEqual(page.values(), { "first_click.utm_campaign": "Spring Sale", "click.utm_campaign": "second" });
+});
+
+test("when the first ad click expires, the next oldest one we know takes its place", () => {
+  const b = browser();
+  b.open(AD).ads.start();
+  b.wait(60);
+  b.open("https://example.com/?gclid=second&utm_campaign=Two").ads.start();
+  b.wait(40);
+  const page = b.open("https://example.com/", ["first_click.gclid", "click.gclid"]);
+  page.ads.start();
+  assert.deepEqual(page.values(), { "first_click.gclid": "second", "click.gclid": "second" });
+});
+
+test("never saves the page address or an email hidden in a UTM tag", () => {
+  for (const email of ["jane%40example.com", "jane%2540example.com"]) {
+    const b = browser();
+    b.open(`https://example.com/private-page?gclid=a1&utm_source=x&utm_content=${email}`).ads.start();
+    const saved = b.store.get("ad_attribution");
+    assert.doesNotMatch(saved, /jane|private-page/);
+    assert.deepEqual(Object.keys(JSON.parse(saved).click).sort(), ["at", "gclid", "utm_source"]);
+  }
+});
+
+test("withdrawing consent also empties the forms in other open tabs", () => {
+  const b = browser();
+  const one = b.open(AD, ["click.gclid"]);
+  const two = b.open(AD, ["click.gclid"]);
+  one.ads.start();
+  two.ads.start();
+  assert.equal(two.values()["click.gclid"], "AbC-123_x");
+  one.ads.forget();
+  assert.equal(two.values()["click.gclid"], "");
+  two.submit();
+  assert.equal(two.values()["click.gclid"], "");
+});
+
+test("has no network code and sets no cookies", () => {
+  assert.doesNotMatch(SOURCE, /fetch\(|XMLHttpRequest|sendBeacon|WebSocket|EventSource|new Image|\.cookie/);
+});
+
+test("the form fields in the README become a leads.csv the report can read", () => {
+  // Field names and data-ad-field values are read from the README, so the two can't drift apart.
+  const readme = fs.readFileSync(path.join(__dirname, "..", "README.md"), "utf8");
+  const fields = [...readme.matchAll(/<input type="hidden" name="(\w+)"\s+data-ad-field="([\w.]+)">/g)]
+    .map((m) => [m[1], m[2]]);
+  assert.ok(fields.length >= 7);
+
+  const visits = {
+    "ad, then newsletter": ["?gclid=g1&utm_campaign=spring", "?utm_source=mail&utm_campaign=newsletter"],
+    "two ads": ["?gclid=g2&utm_campaign=spring", "?fbclid=f2&utm_campaign=webinar"],
+    "newsletter, then ad": ["?utm_source=mail&utm_campaign=newsletter", "?fbclid=f3&utm_campaign=webinar"],
+    "second ad has no campaign name": ["?gclid=g4&utm_campaign=spring", "?gclid=g5"],
+    "newsletter only": ["?utm_source=mail&utm_campaign=newsletter"],
+  };
+  const columns = ["lead_id", "submitted_at", "first_campaign_id", "last_campaign_id", "clicked_at", "gclid",
+    "gbraid", "wbraid", "fbclid", "meta_lead_id", "email", "phone", "ad_consent", "qualified_at"];
+  const rows = Object.values(visits).map((urls, i) => {
+    const b = browser();
+    let page;
+    for (const query of urls) {
+      page = b.open("https://example.com/" + query, fields.map((f) => f[1]));
+      page.ads.start();
+      b.wait(1);
+    }
+    const form = Object.fromEntries(fields.map(([name, from]) => [name, page.values()[from]]));
+    const lead = { ...form, lead_id: `DEMO-${i}`, submitted_at: "2026-03-05T12:00:00Z", ad_consent: "granted" };
+    return columns.map((c) => lead[c] ?? "");
+  });
+
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "ads-"));
+  try {
+    const save = (name, lines) => fs.writeFileSync(path.join(folder, name), lines.map((l) => l.join(",")).join("\n") + "\n");
+    save("leads.csv", [columns, ...rows]);
+    save("campaigns.csv", [["campaign_id", "platform", "campaign_name"], ["spring", "google", "Spring"], ["webinar", "meta", "Webinar"]]);
+    save("ad_spend.csv", [["day", "campaign_id", "clicks", "cost"], ["2026-03-01", "spring", 9, "90.00"], ["2026-03-01", "webinar", 5, "50.00"]]);
+    save("deals.csv", [["deal_id", "lead_id", "status", "opened_at", "closed_at", "value", "currency"],
+      ["D1", "DEMO-0", "won", "2026-03-06T12:00:00Z", "2026-03-20T12:00:00Z", "500.00", "USD"]]);
+    const leads = (credit) => {
+      const out = execFileSync("python3", [path.join(__dirname, "..", "example", "run.py"), "--csv", folder, "--credit", credit], { encoding: "utf8" });
+      return Object.fromEntries(["Spring", "Webinar", "(no campaign)"]
+        .map((name) => [name, Number(out.split("\n").find((l) => l.startsWith(name)).slice(name.length).trim().split(/\s+/)[1])]));
+    };
+    // The newsletter never takes credit. A click with no campaign name is not guessed.
+    assert.deepEqual(leads("last"), { Spring: 1, Webinar: 2, "(no campaign)": 2 });
+    assert.deepEqual(leads("first"), { Spring: 3, Webinar: 1, "(no campaign)": 1 });
+  } finally {
+    fs.rmSync(folder, { recursive: true });
+  }
 });

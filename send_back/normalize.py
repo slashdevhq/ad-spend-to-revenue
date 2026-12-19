@@ -17,6 +17,10 @@ import hashlib
 import re
 
 
+# 1, then an area code and an exchange that start with 2 to 9 and do not end in 11 (like 911).
+US_OR_CANADA = re.compile(r"1[2-9](?!11)\d\d[2-9](?!11)\d{6}")
+
+
 def sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -43,7 +47,7 @@ def meta_email(raw):
 def google_phone(raw, country_code="1"):
     """E.164 format: a plus sign, the country code, then digits only.
 
-    A number without a plus is only accepted if it is a 10-digit US or Canadian one
+    A number without a plus is only accepted if it could be a real US or Canadian one
     (country_code "1"). For any other country, save numbers with the plus and country code.
     """
     raw = (raw or "").strip()
@@ -57,6 +61,8 @@ def google_phone(raw, country_code="1"):
             digits = "1" + digits
         elif not (len(digits) == 11 and digits[0] == "1"):
             return None
+    if digits.startswith("1") and not US_OR_CANADA.fullmatch(digits):
+        return None
     return f"+{digits}" if re.fullmatch(r"[1-9]\d{7,14}", digits) else None
 
 

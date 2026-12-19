@@ -4,7 +4,8 @@
     python3 send_back/build.py --csv my_folder --no-sensitive-data
     python3 send_back/build.py --sent sent.csv     skip events you already sent
 
-It writes JSON files to send_back/out/ and lists every event it left out, with the reason.
+It writes JSON files to a new folder, such as send_back/out/run-001, and lists every event it
+left out, with the reason. It never deletes or overwrites a file.
 There is no network code in this folder, and the account IDs are placeholders.
 
 Google: the Data Manager API request body (events:ingest), with validateOnly set to true.
@@ -15,6 +16,7 @@ Meta:   the Conversions API request body.
 import argparse
 import csv
 import json
+import re
 import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -44,14 +46,10 @@ def find_events(db):
         events.append({"kind": "won_deal", "id": f"{deal['deal_id']}-won", "at": deal["closed_at"],
                        "value": deal["value"], "currency": deal["currency"], "lead": leads[deal["lead_id"]]})
     for event in events:
-        event["time"] = parse(event["at"])
+        event["time"] = run.parse_time(event["at"])
         clicked = event["lead"]["clicked_at"]
-        event["clicked"] = parse(clicked) if clicked else None
+        event["clicked"] = run.parse_time(clicked) if clicked else None
     return sorted(events, key=lambda e: (e["time"], e["id"]))
-
-
-def parse(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 def platform_of(lead):
@@ -106,6 +104,8 @@ def meta_event(event, now, country_code="1"):
         return None, "event is more than 7 days old"
     if lead["fbclid"] and not event["clicked"]:
         return None, "no click time"
+    if lead["meta_lead_id"] and not re.fullmatch(r"[0-9]{15,17}", lead["meta_lead_id"]):
+        return None, "Meta lead ID is not a 15 to 17 digit number"
     user = {}
     if lead["meta_lead_id"]:
         user["lead_id"] = int(lead["meta_lead_id"])
@@ -178,20 +178,36 @@ def read_sent(path):
     """A CSV with the columns platform,event_id that your real sender adds to after each success."""
     if not path:
         return frozenset()
+    sent = set()
     try:
         with open(path, newline="", encoding="utf-8-sig") as f:
-            return frozenset((row["platform"].strip(), row["event_id"].strip()) for row in csv.DictReader(f))
-    except (OSError, KeyError) as error:
+            for row in csv.DictReader(f):
+                platform, event_id = ((row[c] or "").strip() for c in ("platform", "event_id"))
+                if platform.lower() not in ("google", "meta") or not event_id:
+                    raise run.DataError(f"{path} has a row that is not google or meta plus an event ID: {row}")
+                sent.add((platform.lower(), event_id))
+    except (OSError, KeyError, UnicodeDecodeError) as error:
         raise run.DataError(f"{path} needs the columns platform,event_id ({error!r})") from None
+    return frozenset(sent)
+
+
+def next_folder(parent):
+    """Make run-001, run-002 and so on, so one run never touches the files of another."""
+    number = 1
+    while True:
+        folder = parent / f"run-{number:03d}"
+        try:
+            folder.mkdir(parents=True)
+            return folder
+        except FileExistsError:
+            number += 1
 
 
 def write(out, name, requests):
-    out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob(f"{name}_*.json"):
-        old.unlink()
     for number, request in enumerate(requests, 1):
         path = out / f"{name}_{number}.json"
-        path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+        with open(path, "x", encoding="utf-8") as f:  # "x" refuses to replace an existing file
+            f.write(json.dumps(request, indent=2) + "\n")
         print(f"  wrote {path.name}")
 
 
@@ -202,7 +218,8 @@ def main():
     parser.add_argument("--sent", metavar="FILE", help="CSV of events already sent: platform,event_id")
     parser.add_argument("--country-code", default="1", help="1 reads 10-digit numbers as US or Canadian (default). "
                         "Any other value: only numbers that start with + are used")
-    parser.add_argument("--out", metavar="FOLDER", default=HERE / "out")
+    parser.add_argument("--out", metavar="FOLDER", type=Path,
+                        help="a new or empty folder (default: the next send_back/out/run-001, run-002 ...)")
     parser.add_argument("--no-sensitive-data", action="store_true",
                         help="confirm your files hold no health or other sensitive data")
     args = parser.parse_args()
@@ -211,23 +228,29 @@ def main():
         sys.exit("Stop. Google and Meta do not allow health and other sensitive data in these uploads.\n"
                  "If you run a clinic, use example/run.py and report totals on your own side instead.\n"
                  "Otherwise, check your files and run again with --no-sensitive-data.")
+    if args.out and args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+        sys.exit(f"{args.out} is not empty. Choose a new folder, so none of your files are touched.")
     try:
-        now = parse(args.now) if args.now else make_data.NOW if demo else datetime.now(timezone.utc)
-        if now.tzinfo is None:
-            raise ValueError("it has no time zone")
+        now = run.parse_time(args.now) if args.now else make_data.NOW if demo else datetime.now(timezone.utc)
+    except ValueError as error:
+        sys.exit(f"--now {error}")
+    try:
         sent = read_sent(args.sent)
         events = find_events(run.load(args.csv))
-    except ValueError as error:
-        sys.exit(f"--now is not usable: {error}")
     except run.DataError as error:
         sys.exit(f"Could not load the data. {error}")
 
     ready, left_out = build(events, now, sent, args.country_code)
+    if args.out:
+        out = args.out
+        out.mkdir(parents=True, exist_ok=True)
+    else:
+        out = next_folder(HERE / "out")
     print("DRY RUN. Nothing is sent. " + ("Demo data, all made up." if demo else ""))
-    print(f"As of {now.isoformat(timespec='minutes')}: {len(events)} qualified leads and won deals found.\n")
+    print(f"As of {now.isoformat(timespec='minutes')}: {len(events)} qualified leads and won deals found.\nFiles go to {out}\n")
     for platform, requests in (("google", google_requests(ready["google"])), ("meta", meta_requests(ready["meta"]))):
         print(f"{platform.title()}: {len(ready[platform])} ready")
-        write(Path(args.out), platform, requests)
+        write(out, platform, requests)
         for (where, reason), count in sorted(left_out.items()):
             if where == platform:
                 print(f"  left out {count:>4}  {reason}")

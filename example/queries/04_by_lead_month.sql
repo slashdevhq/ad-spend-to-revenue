@@ -16,13 +16,18 @@ results AS (
     FROM credited_leads l LEFT JOIN deals_per_lead d USING (lead_id)
     WHERE l.campaign_id IS NOT NULL
     GROUP BY 1
+),
+months AS (  -- a month can have leads but no spend, after a campaign has ended
+    SELECT month FROM spend UNION SELECT month FROM results
 )
-SELECT s.month AS lead_month,
-       ROUND(s.spend, 2)                               AS spend,
+SELECT m.month AS lead_month,
+       ROUND(COALESCE(s.spend, 0), 2)                  AS spend,
        COALESCE(r.leads, 0)                            AS leads,
        COALESCE(r.deals, 0)                            AS deals,
        COALESCE(r.won, 0)                              AS won,
        ROUND(100.0 * r.open_deals / NULLIF(r.deals, 0), 1) AS open_pct,
        ROUND(COALESCE(r.won_value, 0) / NULLIF(s.spend, 0), 2) AS revenue_per_dollar
-FROM spend s LEFT JOIN results r USING (month)
-ORDER BY s.month;
+FROM months m
+LEFT JOIN spend s ON s.month = m.month
+LEFT JOIN results r ON r.month = m.month
+ORDER BY m.month;

@@ -5,6 +5,7 @@ The "official" tests use the examples printed in Google's and Meta's own documen
 import ast
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,7 +52,9 @@ class Normalizing(unittest.TestCase):
         for value in (None, "", "   ", "n/a", "two@at@example.com", "no-dot@example"):
             self.assertIsNone(hashed(google_email(value)), value)
             self.assertIsNone(hashed(meta_email(value)), value)
-        for value in (None, "", "555-0100", "0812 555 0100", "650-555-0100 ext 4", "+44 (0)20 5550 0100", "+1"):
+        for value in (None, "", "555-0100", "0812 555 0100", "650-555-0100 ext 4", "+44 (0)20 5550 0100", "+1",
+                      "0612345678", "070 123 45 67", "+10612345678", "123-456-7890", "1234567890",
+                      "202-155-0100", "911-555-0100", "202-911-0100"):
             self.assertIsNone(hashed(google_phone(value)), value)
             self.assertIsNone(hashed(meta_phone(value)), value)
 
@@ -115,6 +118,12 @@ class MetaEvents(unittest.TestCase):
         self.assertEqual(payload["user_data"]["lead_id"], 1234567890123456)
         self.assertEqual(payload["custom_data"], {"event_source": "crm", "lead_event_source": "Example CRM"})
 
+    def test_one_odd_meta_lead_id_does_not_stop_the_rest(self):
+        odd = [event(meta_lead_id=value, platform="meta") for value in ("l:123", "l:1234567890123456", "123")]
+        ready, left_out = build.build([*odd, event(fbclid="a")], NOW)
+        self.assertEqual(len(ready["meta"]), 1)
+        self.assertEqual(left_out["meta", "Meta lead ID is not a 15 to 17 digit number"], 3)
+
     def test_seven_day_limit(self):
         self.assertIsNotNone(build.meta_event(event(fbclid="a", happened_days_ago=7), NOW)[0])
         self.assertIsNone(build.meta_event(event(fbclid="a", happened_days_ago=7.01), NOW)[0])
@@ -154,31 +163,69 @@ class Building(unittest.TestCase):
 class DryRun(unittest.TestCase):
     def test_there_is_no_network_code(self):
         allowed = {"argparse", "csv", "json", "sys", "collections", "datetime", "pathlib", "hashlib", "re",
-                   "make_data", "run", "normalize"}
-        for name in ("build.py", "normalize.py"):
-            for node in ast.walk(ast.parse((HERE / name).read_text(encoding="utf-8"))):
+                   "random", "sqlite3", "make_data", "run", "normalize"}
+        example = HERE.parent / "example"
+        for path in (HERE / "build.py", HERE / "normalize.py", example / "run.py", example / "make_data.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module]
-                    self.assertLessEqual({n.split(".")[0] for n in names}, allowed, name)
+                    self.assertLessEqual({n.split(".")[0] for n in names}, allowed, path.name)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
 
     def run_build(self, *args):
-        return subprocess.run([sys.executable, str(HERE / "build.py"), *args], capture_output=True, text=True)
+        return subprocess.run([sys.executable, str(HERE / "build.py"), *map(str, args)], capture_output=True, text=True)
 
     def test_files_hold_no_plain_contact_details(self):
-        with tempfile.TemporaryDirectory() as folder:
-            result = self.run_build("--out", folder)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            files = sorted(Path(folder).glob("*.json"))
-            self.assertEqual([f.name for f in files], ["google_1.json", "meta_1.json"])
-            text = "".join(f.read_text(encoding="utf-8") for f in files)
-            self.assertIsNone(re.search(r"@|555-01", text))
-            self.assertTrue(json.loads(files[0].read_text(encoding="utf-8"))["validateOnly"])
+        result = self.run_build("--out", self.folder / "new")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = sorted((self.folder / "new").iterdir())
+        self.assertEqual([f.name for f in files], ["google_1.json", "meta_1.json"])
+        text = "".join(f.read_text(encoding="utf-8") for f in files)
+        self.assertIsNone(re.search(r"@|555-01", text))
+        self.assertTrue(json.loads(files[0].read_text(encoding="utf-8"))["validateOnly"])
+
+    def test_a_folder_with_files_in_it_is_left_alone(self):
+        for name in ("google_credentials.json", "meta_1.json"):
+            (self.folder / name).write_text("mine", encoding="utf-8")
+        result = self.run_build("--out", self.folder)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not empty", result.stderr)
+        self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in self.folder.iterdir()},
+                         {"google_credentials.json": "mine", "meta_1.json": "mine"})
+
+    def test_each_run_gets_its_own_folder(self):
+        self.assertEqual([build.next_folder(self.folder).name for _ in range(2)], ["run-001", "run-002"])
 
     def test_your_own_files_need_the_sensitive_data_check(self):
-        with tempfile.TemporaryDirectory() as folder:
-            result = self.run_build("--csv", folder, "--out", folder)
+        result = self.run_build("--csv", self.folder, "--out", self.folder / "new")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("If you run a clinic", result.stderr)
+
+    def test_a_bad_time_in_the_data_is_not_blamed_on_now(self):
+        data = self.folder / "data"
+        shutil.copytree(build.run.DEMO, data)
+        text = (data / "deals.csv").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if ",won," in l)
+        closed = line.split(",")[4]
+        (data / "deals.csv").write_text(text.replace(closed, "2026-02-30T10:00:00-05:00", 1), encoding="utf-8")
+        result = self.run_build("--csv", data, "--no-sensitive-data", "--out", self.folder / "new")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("--now", result.stderr)
+        self.assertRegex(result.stderr, r"deals\.csv line \d+: closed_at")
+        self.assertIn("--now", self.run_build("--now", "yesterday").stderr)
+
+    def test_the_sent_list_accepts_any_case_and_refuses_unknown_platforms(self):
+        sent = self.folder / "sent.csv"
+        sent.write_text("platform,event_id\nGoogle, E1 \nMETA,E2\n", encoding="utf-8")
+        self.assertEqual(build.read_sent(sent), {("google", "E1"), ("meta", "E2")})
+        for bad in ("platform,event_id\nGoogle Ads,E1\n", "platform,id\ngoogle,E1\n", "platform,event_id\ngoogle\n"):
+            sent.write_text(bad, encoding="utf-8")
+            with self.assertRaises(build.run.DataError):
+                build.read_sent(sent)
 
 
 if __name__ == "__main__":

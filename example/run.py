@@ -8,8 +8,10 @@ Runs offline. The data is loaded into memory only. Nothing is saved or sent.
 """
 import argparse
 import csv
+import re
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -19,6 +21,13 @@ TABLES = ["campaigns", "ad_spend", "leads", "deals"]
 
 class DataError(Exception):
     """A problem in the CSV files that the user can fix."""
+
+
+def parse_time(text):
+    """Read a time like 2026-03-31T14:05:00-05:00 or 2026-03-31T19:05:00Z. The time zone is required."""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{3}|\.\d{6})?)?(Z|[+-]\d\d:\d\d)", text):
+        raise ValueError("needs a time with a time zone, like 2026-03-31T14:05:00-05:00")
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 def load(folder, credit="last"):
@@ -44,7 +53,7 @@ def fill(db, folder, credit):
     # The one place that decides which ad gets the credit. Every query reads this view.
     column = {"first": "first_campaign_id", "last": "last_campaign_id"}[credit]
     db.execute(f"""CREATE VIEW credited_leads AS
-                   SELECT l.*, l.{column} AS campaign_id, COALESCE(c.campaign_name, '(no paid ad)') AS campaign
+                   SELECT l.*, l.{column} AS campaign_id, COALESCE(c.campaign_name, '(no campaign)') AS campaign
                    FROM leads l LEFT JOIN campaigns c ON c.campaign_id = l.{column}""")
 
 
@@ -63,10 +72,16 @@ def load_table(db, table, path):
         raise DataError(f"{path.name} is missing column(s): {', '.join(missing)}")
     for row in reader:
         values = [(row[c] or "").strip() or None for c in columns]  # blank means unknown
+        for column, value in zip(columns, values):
+            if column.endswith("_at") and value:
+                try:
+                    parse_time(value)
+                except ValueError as error:
+                    raise DataError(f"{path.name} line {reader.line_num}: {column} {value!r}: {error}") from None
         try:
             db.execute(insert, values)
         except sqlite3.IntegrityError as error:
-            hint = " (it points to an ID that is not in the other file)" if "FOREIGN KEY" in str(error) else ""
+            hint = " (it points to an ID that is not in the other file, such as a campaign missing from campaigns.csv)" if "FOREIGN KEY" in str(error) else ""
             raise DataError(f"{path.name} line {reader.line_num}: {error}{hint}") from None
     if reader.line_num < 2:
         raise DataError(f"{path.name} has no rows")

@@ -54,11 +54,11 @@ class ExampleTest(unittest.TestCase):
         for row in self.csv["ad_spend"]:
             spend[self.names[row["campaign_id"]]] += float(row["cost"])
         for credit, answers in self.answers.items():
-            owner = {lead["lead_id"]: self.names.get(lead[f"{credit}_campaign_id"], "(no paid ad)")
+            owner = {lead["lead_id"]: self.names.get(lead[f"{credit}_campaign_id"], "(no campaign)")
                      for lead in self.csv["leads"]}
             costs = {r["campaign"]: r for r in answers["01"]}
             money = {r["campaign"]: r for r in answers["02"]}
-            self.assertEqual(set(costs), set(self.names.values()) | {"(no paid ad)"})
+            self.assertEqual(set(costs), set(self.names.values()) | {"(no campaign)"})
             self.assertEqual(set(money), set(costs))
             for name in costs:
                 with self.subTest(credit=credit, campaign=name):
@@ -144,6 +144,40 @@ class ExampleTest(unittest.TestCase):
         self.check_load_error("ad_spend", "2026-01-01", "1/1/2026", r"ad_spend\.csv line 2")
         self.check_load_error("deals", "USD", "EUR", "mixes currencies")
         self.check_load_error("deals", "DEMO-L", "NOPE-L", "points to an ID")
+
+    def changed(self, table, edit):
+        """Load a copy of the data after edit(rows) has changed one table."""
+        rows = read(table)
+        edit(rows)
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copytree(make_data.DATA, folder, dirs_exist_ok=True)
+            with open(Path(folder) / f"{table}.csv", "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, rows[0].keys())
+                writer.writeheader()
+                writer.writerows(rows)
+            db = run.load(folder)
+        self.addCleanup(db.close)
+        return db
+
+    def test_a_lead_may_have_only_one_of_the_two_campaigns(self):
+        def edit(rows):
+            lead = next(r for r in rows if r["last_campaign_id"])
+            lead["last_campaign_id"] = ""
+        db = self.changed("leads", edit)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM leads").fetchone()[0], len(self.csv["leads"]))
+
+    def test_leads_from_a_month_without_spend_are_kept(self):
+        def edit(rows):
+            rows[:] = [r for r in rows if not r["day"].startswith("2026-11")]
+        _, columns, rows = run.run_query(self.changed("ad_spend", edit), run.HERE / "queries" / "04_by_lead_month.sql")
+        rows = [dict(zip(columns, row)) for row in rows]
+        before = self.answers["last"]["04"]
+        self.assertEqual([r["leads"] for r in rows], [r["leads"] for r in before])
+        self.assertEqual((rows[-1]["lead_month"], rows[-1]["spend"], rows[-1]["revenue_per_dollar"]), ("2026-11", 0, None))
+
+    def test_an_impossible_date_is_blamed_on_the_right_file(self):
+        first = self.csv["leads"][0]["submitted_at"]
+        self.check_load_error("leads", first, "2026-02-30T10:00:00-05:00", r"leads\.csv line 2: submitted_at")
 
     def test_a_time_without_a_time_zone_is_refused(self):
         first = self.csv["leads"][0]["submitted_at"]

@@ -22,7 +22,7 @@ results AS (
 ),
 names AS (
     SELECT campaign_id, campaign_name AS campaign FROM campaigns
-    UNION ALL SELECT NULL, '(no paid ad)'
+    UNION ALL SELECT NULL, '(no campaign)'
 )
 SELECT n.campaign,
        ROUND(s.spend, 2)                                AS spend,
