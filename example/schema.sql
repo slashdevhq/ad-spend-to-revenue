@@ -19,8 +19,10 @@ CREATE TABLE ad_spend (
 CREATE TABLE leads (
     lead_id           TEXT PRIMARY KEY,
     submitted_at      TEXT NOT NULL,
-    first_campaign_id TEXT REFERENCES campaigns,  -- the first ad clicked. Blank: no ad, or not known
-    last_campaign_id  TEXT REFERENCES campaigns,  -- the latest ad clicked. The two do not depend on each other
+    -- The first and latest ad clicked. Blank: no ad, or not known. These come from a web address,
+    -- so anything can be in them. run.py counts an unknown one under (no campaign) and says so.
+    first_campaign_id TEXT,
+    last_campaign_id  TEXT,
     clicked_at        TEXT,
     gclid             TEXT,
     gbraid            TEXT,

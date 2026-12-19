@@ -53,7 +53,7 @@ def fill(db, folder, credit):
     # The one place that decides which ad gets the credit. Every query reads this view.
     column = {"first": "first_campaign_id", "last": "last_campaign_id"}[credit]
     db.execute(f"""CREATE VIEW credited_leads AS
-                   SELECT l.*, l.{column} AS campaign_id, COALESCE(c.campaign_name, '(no campaign)') AS campaign
+                   SELECT l.*, c.campaign_id, COALESCE(c.campaign_name, '(no campaign)') AS campaign
                    FROM leads l LEFT JOIN campaigns c ON c.campaign_id = l.{column}""")
 
 
@@ -81,10 +81,22 @@ def load_table(db, table, path):
         try:
             db.execute(insert, values)
         except sqlite3.IntegrityError as error:
-            hint = " (it points to an ID that is not in the other file, such as a campaign missing from campaigns.csv)" if "FOREIGN KEY" in str(error) else ""
+            hint = " (it points to an ID that is not in the other file, such as a campaign that is not in campaigns.csv)" if "FOREIGN KEY" in str(error) else ""
             raise DataError(f"{path.name} line {reader.line_num}: {error}{hint}") from None
     if reader.line_num < 2:
         raise DataError(f"{path.name} has no rows")
+
+
+def unknown_campaigns(db, credit):
+    """Describe leads whose campaign is not in campaigns.csv, or return None."""
+    rows = db.execute(f"""SELECT {credit}_campaign_id AS id, COUNT(*) AS leads FROM leads
+                          WHERE {credit}_campaign_id NOT IN (SELECT campaign_id FROM campaigns)
+                          GROUP BY 1 ORDER BY 2 DESC, 1""").fetchall()
+    if not rows:
+        return None
+    examples = ", ".join(ascii(row["id"][:40]) for row in rows[:5])
+    return (f"CHECK THIS: {sum(row['leads'] for row in rows)} leads have a campaign that is not in campaigns.csv. "
+            f"They are counted under (no campaign).\nFor example: {examples}")
 
 
 def run_query(db, path):
@@ -126,6 +138,9 @@ def main():
     if Path(args.csv) == DEMO:
         print("Demo data. Every company, lead and number is made up. These are not benchmarks.")
     print(f"Credit goes to the {args.credit} ad the lead clicked.\n")
+    note = unknown_campaigns(db, args.credit)
+    if note:
+        print(note + "\n")
     for path in sorted((HERE / "queries").glob("*.sql")):
         question, columns, rows = run_query(db, path)
         print(f"{path.stem[:2]}. {question}\n\n{format_table(columns, rows)}\n\n    How it is counted: queries/{path.name}\n")

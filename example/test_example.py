@@ -144,6 +144,7 @@ class ExampleTest(unittest.TestCase):
         self.check_load_error("ad_spend", "2026-01-01", "1/1/2026", r"ad_spend\.csv line 2")
         self.check_load_error("deals", "USD", "EUR", "mixes currencies")
         self.check_load_error("deals", "DEMO-L", "NOPE-L", "points to an ID")
+        self.check_load_error("ad_spend", ",C1,", ",C9,", "points to an ID")
 
     def changed(self, table, edit):
         """Load a copy of the data after edit(rows) has changed one table."""
@@ -165,6 +166,30 @@ class ExampleTest(unittest.TestCase):
             lead["last_campaign_id"] = ""
         db = self.changed("leads", edit)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM leads").fetchone()[0], len(self.csv["leads"]))
+
+    def test_an_unknown_campaign_is_counted_and_reported_but_does_not_stop_the_report(self):
+        def edit(rows):
+            for lead in [r for r in rows if r["last_campaign_id"] == "C1"][:2]:
+                lead["last_campaign_id"] = "typo\x1b[31m"
+        db = self.changed("leads", edit)
+        _, columns, rows = run.run_query(db, run.HERE / "queries" / "01_cost_per_won_deal.sql")
+        leads = {row["campaign"]: row["leads"] for row in rows}
+        before = {r["campaign"]: r["leads"] for r in self.answers["last"]["01"]}
+        self.assertEqual(leads["Inventory Software Search"], before["Inventory Software Search"] - 2)
+        self.assertEqual(leads["(no campaign)"], before["(no campaign)"] + 2)
+        note = run.unknown_campaigns(db, "last")
+        self.assertIn("2 leads", note)
+        self.assertNotIn("\x1b", note)  # the value comes from a web address, so it must not control the terminal
+        self.assertIsNone(run.unknown_campaigns(db, "first"))
+
+    def test_only_the_click_id_of_the_right_platform_counts(self):
+        def edit(rows):
+            lead = next(r for r in rows if r["last_campaign_id"] == "C1" and r["gclid"])
+            lead["gclid"], lead["fbclid"] = "", "from-an-ordinary-post"
+        _, columns, rows = run.run_query(self.changed("leads", edit), run.HERE / "queries" / "05_tracking_health.sql")
+        after = {row["campaign"]: row["with_click_id"] for row in rows}
+        before = {r["campaign"]: r["with_click_id"] for r in self.answers["last"]["05"]}
+        self.assertEqual(after["Inventory Software Search"], before["Inventory Software Search"] - 1)
 
     def test_leads_from_a_month_without_spend_are_kept(self):
         def edit(rows):

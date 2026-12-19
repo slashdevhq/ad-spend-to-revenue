@@ -53,12 +53,16 @@ def find_events(db):
 
 
 def platform_of(lead):
-    """Send a result only to the platform whose ad was clicked. None means no ad was involved."""
+    """Send a result only to the platform whose ad was clicked last. None means we can't tell.
+
+    A known campaign decides, so this always agrees with the report. Without one, a gclid, gbraid,
+    wbraid or Meta lead ID is enough. An fbclid is not: Facebook adds it to unpaid links too.
+    """
+    if lead["platform"]:
+        return lead["platform"]
     if lead["gclid"] or lead["gbraid"] or lead["wbraid"]:
         return "google"
-    if lead["fbclid"] or lead["meta_lead_id"]:
-        return "meta"
-    return lead["platform"]  # the click ID was lost, but the campaign is known
+    return "meta" if lead["meta_lead_id"] else None
 
 
 def google_event(event, now, country_code="1"):
@@ -138,7 +142,9 @@ def build(events, now, sent=frozenset(), country_code="1"):
     for event in events:
         platform = platform_of(event["lead"])
         if platform not in ready:
-            left_out["neither", "not from a Google or Meta ad"] += 1
+            unclear = event["lead"]["fbclid"] and not platform
+            left_out["neither", "has an fbclid, but no known Meta campaign" if unclear
+                     else "not from a Google or Meta ad"] += 1
         elif event["lead"]["ad_consent"] != "granted":
             left_out[platform, "no ad consent on record"] += 1
         elif event["time"] > now:
@@ -203,6 +209,16 @@ def next_folder(parent):
             number += 1
 
 
+def check_folder(folder):
+    """Stop unless this is a new or empty folder."""
+    if folder.is_symlink() and not folder.exists():
+        sys.exit(f"{folder} is a broken link: the folder it points to does not exist. Choose another folder.")
+    if folder.exists() and not folder.is_dir():
+        sys.exit(f"{folder} is a file, not a folder. Choose another name.")
+    if folder.exists() and any(folder.iterdir()):
+        sys.exit(f"{folder} is not empty. Choose a new folder, so none of your files are touched.")
+
+
 def write(out, name, requests):
     for number, request in enumerate(requests, 1):
         path = out / f"{name}_{number}.json"
@@ -228,8 +244,8 @@ def main():
         sys.exit("Stop. Google and Meta do not allow health and other sensitive data in these uploads.\n"
                  "If you run a clinic, use example/run.py and report totals on your own side instead.\n"
                  "Otherwise, check your files and run again with --no-sensitive-data.")
-    if args.out and args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
-        sys.exit(f"{args.out} is not empty. Choose a new folder, so none of your files are touched.")
+    if args.out:
+        check_folder(args.out)
     try:
         now = run.parse_time(args.now) if args.now else make_data.NOW if demo else datetime.now(timezone.utc)
     except ValueError as error:
@@ -243,7 +259,10 @@ def main():
     ready, left_out = build(events, now, sent, args.country_code)
     if args.out:
         out = args.out
-        out.mkdir(parents=True, exist_ok=True)
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            sys.exit(f"Cannot create {out}: {error.strerror}")
     else:
         out = next_folder(HERE / "out")
     print("DRY RUN. Nothing is sent. " + ("Demo data, all made up." if demo else ""))
@@ -255,7 +274,11 @@ def main():
             if where == platform:
                 print(f"  left out {count:>4}  {reason}")
         print()
-    print(f"Neither: {left_out['neither', 'not from a Google or Meta ad']} left out, not from a Google or Meta ad\n")
+    print("Neither")
+    for (where, reason), count in sorted(left_out.items()):
+        if where == "neither":
+            print(f"  left out {count:>4}  {reason}")
+    print()
     for platform in ("google", "meta"):
         if ready[platform]:
             sample = max(ready[platform], key=lambda e: "-won" in str(e))  # a won deal, if there is one

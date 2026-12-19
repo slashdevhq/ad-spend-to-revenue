@@ -82,7 +82,7 @@ test("first touch stays, last touch moves, and two visits are never mixed", () =
   const b = browser();
   b.open(AD).ads.start();
   b.wait(5);
-  const page = b.open("https://example.com/?fbclid=Fb_9&utm_source=facebook",
+  const page = b.open("https://example.com/?fbclid=Fb_9&utm_medium=paid_social",
     ["first.gclid", "last.gclid", "last.fbclid", "last.utm_campaign"]);
   page.ads.start();
   assert.deepEqual(page.values(),
@@ -172,7 +172,7 @@ test("reopening the first ad link does not take credit from a later ad", () => {
   const b = browser();
   b.open(AD).ads.start();
   b.wait(3);
-  b.open("https://example.com/?fbclid=Fb_9&utm_campaign=second").ads.start();
+  b.open("https://example.com/?fbclid=Fb_9&utm_medium=paid_social&utm_campaign=second").ads.start();
   b.wait(3);
   const page = b.open(AD, ["first_click.utm_campaign", "click.utm_campaign"]);
   page.ads.start();
@@ -213,6 +213,41 @@ test("withdrawing consent also empties the forms in other open tabs", () => {
   assert.equal(two.values()["click.gclid"], "");
 });
 
+test("an fbclid without a paid marker is not an ad click, in either order", () => {
+  const names = ["click.gclid", "click.fbclid", "click.utm_campaign", "first_click.gclid", "first_click.fbclid"];
+  const google = "https://example.com/?gclid=AAA&utm_campaign=111";
+  for (const post of ["?fbclid=ORG", "?fbclid=ORG&utm_medium=social&utm_campaign=post", "?fbclid=ORG&utm_campaign=222"]) {
+    for (const order of [[google, "https://example.com/" + post], ["https://example.com/" + post, google]]) {
+      const b = browser();
+      let page;
+      for (const url of order) {
+        page = b.open(url, names);
+        page.ads.start();
+        b.wait(1);
+      }
+      assert.deepEqual(page.values(), { "click.gclid": "AAA", "click.fbclid": "", "click.utm_campaign": "111",
+        "first_click.gclid": "AAA", "first_click.fbclid": "" });
+      assert.doesNotMatch(b.store.get("ad_attribution"), /ORG/);
+    }
+  }
+});
+
+test("a Google ad link shared on Facebook stays a Google click", () => {
+  const page = browser().open("https://example.com/?gclid=AAA&utm_medium=cpc&fbclid=ORG", ["click.gclid", "click.fbclid"]);
+  page.ads.start();
+  assert.deepEqual(page.values(), { "click.gclid": "AAA", "click.fbclid": "" });
+});
+
+test("the paid marker can be changed", () => {
+  const url = "https://example.com/?fbclid=Fb_9&utm_medium=META-ads";
+  const standard = browser().open(url, ["click.fbclid"]);
+  standard.ads.start();
+  assert.equal(standard.values()["click.fbclid"], "");
+  const changed = browser().open(url, ["click.fbclid"]);
+  changed.ads.start({ paidMediums: ["meta-ads"] });
+  assert.equal(changed.values()["click.fbclid"], "Fb_9");
+});
+
 test("has no network code and sets no cookies", () => {
   assert.doesNotMatch(SOURCE, /fetch\(|XMLHttpRequest|sendBeacon|WebSocket|EventSource|new Image|\.cookie/);
 });
@@ -226,9 +261,13 @@ test("the form fields in the README become a leads.csv the report can read", () 
 
   const visits = {
     "ad, then newsletter": ["?gclid=g1&utm_campaign=spring", "?utm_source=mail&utm_campaign=newsletter"],
-    "two ads": ["?gclid=g2&utm_campaign=spring", "?fbclid=f2&utm_campaign=webinar"],
-    "newsletter, then ad": ["?utm_source=mail&utm_campaign=newsletter", "?fbclid=f3&utm_campaign=webinar"],
+    "two ads": ["?gclid=g2&utm_campaign=spring", "?fbclid=f2&utm_medium=paid_social&utm_campaign=webinar"],
+    "newsletter, then ad": ["?utm_source=mail&utm_campaign=newsletter", "?fbclid=f3&utm_medium=Paid_Social&utm_campaign=webinar"],
     "second ad has no campaign name": ["?gclid=g4&utm_campaign=spring", "?gclid=g5"],
+    "Google ad, then an ordinary Facebook post": ["?gclid=g6&utm_campaign=spring", "?fbclid=ORG1"],
+    "ordinary Facebook post, then Google ad": ["?fbclid=ORG2", "?gclid=g7&utm_campaign=spring"],
+    "ordinary Facebook post only": ["?fbclid=ORG3&utm_source=facebook&utm_medium=social"],
+    "Google ad with a campaign that is not in campaigns.csv": ["?gclid=g8&utm_campaign=sprnig"],
     "newsletter only": ["?utm_source=mail&utm_campaign=newsletter"],
   };
   const columns = ["lead_id", "submitted_at", "first_campaign_id", "last_campaign_id", "clicked_at", "gclid",
@@ -253,15 +292,23 @@ test("the form fields in the README become a leads.csv the report can read", () 
     save("campaigns.csv", [["campaign_id", "platform", "campaign_name"], ["spring", "google", "Spring"], ["webinar", "meta", "Webinar"]]);
     save("ad_spend.csv", [["day", "campaign_id", "clicks", "cost"], ["2026-03-01", "spring", 9, "90.00"], ["2026-03-01", "webinar", 5, "50.00"]]);
     save("deals.csv", [["deal_id", "lead_id", "status", "opened_at", "closed_at", "value", "currency"],
-      ["D1", "DEMO-0", "won", "2026-03-06T12:00:00Z", "2026-03-20T12:00:00Z", "500.00", "USD"]]);
+      ...Object.keys(visits).map((_, i) =>
+        [`D${i}`, `DEMO-${i}`, "won", "2026-03-06T12:00:00Z", "2026-03-20T12:00:00Z", "500.00", "USD"])]);
     const leads = (credit) => {
       const out = execFileSync("python3", [path.join(__dirname, "..", "example", "run.py"), "--csv", folder, "--credit", credit], { encoding: "utf8" });
       return Object.fromEntries(["Spring", "Webinar", "(no campaign)"]
         .map((name) => [name, Number(out.split("\n").find((l) => l.startsWith(name)).slice(name.length).trim().split(/\s+/)[1])]));
     };
-    // The newsletter never takes credit. A click with no campaign name is not guessed.
-    assert.deepEqual(leads("last"), { Spring: 1, Webinar: 2, "(no campaign)": 2 });
-    assert.deepEqual(leads("first"), { Spring: 3, Webinar: 1, "(no campaign)": 1 });
+    // A newsletter or an ordinary post never takes credit. A missing or unknown campaign is not guessed.
+    assert.deepEqual(leads("last"), { Spring: 3, Webinar: 2, "(no campaign)": 4 });
+    assert.deepEqual(leads("first"), { Spring: 5, Webinar: 1, "(no campaign)": 3 });
+
+    // The same file, sent back: ordinary posts must never become a Meta purchase.
+    execFileSync("python3", [path.join(__dirname, "..", "send_back", "build.py"), "--csv", folder, "--no-sensitive-data",
+      "--now", "2026-03-21T12:00:00Z", "--out", path.join(folder, "out")]);
+    const sent = (name) => JSON.parse(fs.readFileSync(path.join(folder, "out", name), "utf8"));
+    assert.deepEqual(sent("google_1.json").events.map((e) => e.adIdentifiers.gclid).sort(), ["g1", "g5", "g6", "g7", "g8"]);
+    assert.deepEqual(sent("meta_1.json").data.map((e) => e.user_data.fbc.split(".").pop()).sort(), ["f2", "f3"]);
   } finally {
     fs.rmSync(folder, { recursive: true });
   }

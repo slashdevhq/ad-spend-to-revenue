@@ -105,7 +105,7 @@ class GoogleEvents(unittest.TestCase):
 
 class MetaEvents(unittest.TestCase):
     def test_website_lead(self):
-        payload, _ = build.meta_event(event(fbclid="AbC_9"), NOW)
+        payload, _ = build.meta_event(event(fbclid="AbC_9", platform="meta"), NOW)
         clicked_ms = int((NOW - timedelta(days=10)).timestamp()) * 1000
         self.assertEqual(payload, {
             "event_name": "Purchase", "event_time": int(NOW.timestamp()) - 86400, "event_id": "E1",
@@ -120,7 +120,7 @@ class MetaEvents(unittest.TestCase):
 
     def test_one_odd_meta_lead_id_does_not_stop_the_rest(self):
         odd = [event(meta_lead_id=value, platform="meta") for value in ("l:123", "l:1234567890123456", "123")]
-        ready, left_out = build.build([*odd, event(fbclid="a")], NOW)
+        ready, left_out = build.build([*odd, event(fbclid="a", platform="meta")], NOW)
         self.assertEqual(len(ready["meta"]), 1)
         self.assertEqual(left_out["meta", "Meta lead ID is not a 15 to 17 digit number"], 3)
 
@@ -144,14 +144,33 @@ class Building(unittest.TestCase):
 
     def test_only_consent_that_was_given_counts(self):
         for consent in ("denied", "unknown"):
-            for click in ({"gclid": "a"}, {"fbclid": "a"}):
+            for click in ({"gclid": "a"}, {"fbclid": "a", "platform": "meta"}):
                 ready, left_out = build.build([event(ad_consent=consent, **click)], NOW)
                 self.assertEqual(ready, {"google": [], "meta": []})
                 self.assertEqual(sum(left_out.values()), 1)
 
     def test_a_result_only_goes_to_the_platform_that_was_clicked(self):
-        ready, _ = build.build([event(gclid="a", platform="meta"), event(fbclid="b"), event(platform=None)], NOW)
-        self.assertEqual((len(ready["google"]), len(ready["meta"])), (1, 1))
+        cases = [  # the lead, then where it goes
+            (dict(platform="google", gclid="a"), "google"),
+            (dict(platform="meta", fbclid="b"), "meta"),
+            (dict(platform="google", fbclid="ordinary post"), "google"),
+            (dict(platform="meta", gclid="older click", fbclid="b"), "meta"),
+            (dict(platform="other", gclid="older click", fbclid="b"), None),
+            # The campaign is blank or unknown. Only Google adds a gclid to ads alone.
+            (dict(platform=None, gclid="a", fbclid="ordinary post"), "google"),
+            (dict(platform=None, meta_lead_id="1234567890123456"), "meta"),
+            (dict(platform=None, fbclid="ordinary post"), None),
+            (dict(platform=None), None),
+        ]
+        for lead, expected in cases:
+            with self.subTest(lead):
+                ready, left_out = build.build([event(**lead)], NOW)
+                self.assertEqual([name for name in ready if ready[name]], [expected] if expected else [])
+                self.assertEqual(sum(left_out.values()), 0 if expected else 1)
+
+    def test_an_fbclid_that_is_left_out_is_explained(self):
+        _, left_out = build.build([event(platform=None, fbclid="ordinary post")], NOW)
+        self.assertEqual(left_out["neither", "has an fbclid, but no known Meta campaign"], 1)
 
     def test_events_already_sent_are_skipped(self):
         ready, left_out = build.build([event(gclid="a")], NOW, sent={("google", "E1")})
@@ -196,6 +215,17 @@ class DryRun(unittest.TestCase):
         self.assertIn("not empty", result.stderr)
         self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in self.folder.iterdir()},
                          {"google_credentials.json": "mine", "meta_1.json": "mine"})
+
+    def test_an_out_path_that_cannot_be_used_gives_a_clear_message(self):
+        link, file = self.folder / "link", self.folder / "file"
+        link.symlink_to(self.folder / "gone")
+        file.write_text("mine", encoding="utf-8")
+        for path, message in ((link, "broken link"), (file, "not a folder"), (file / "new", "Cannot create")):
+            result = self.run_build("--out", path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(file.read_text(encoding="utf-8"), "mine")
 
     def test_each_run_gets_its_own_folder(self):
         self.assertEqual([build.next_folder(self.folder).name for _ in range(2)], ["run-001", "run-002"])

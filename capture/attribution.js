@@ -6,7 +6,11 @@
  *
  * What it saves, in this browser only, under the localStorage key "ad_attribution":
  *   first, last          the first and latest visit that had a click ID or UTM tag
- *   first_click, click   the first and latest visit that had a click ID, so an ad click
+ *   first_click, click   the first and latest ad click: a visit that had a click ID
+ * Facebook also adds an fbclid to ordinary, unpaid links. So an fbclid is ignored unless
+ * utm_medium marks the visit as paid. The default marker is paid_social. To change it:
+ *   AdAttribution.start({ paidMediums: ["paid_social", "my_marker"] })
+ *
  * Each holds the time, the click IDs and the five UTM tags. Never the page address.
  *
  *   AdAttribution.start()          consent given: read the URL, save it, fill the forms
@@ -24,6 +28,7 @@
   var CLICK_IDS = ["gclid", "gbraid", "wbraid", "fbclid"];
   var UTMS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
   var TOUCHES = ["first", "last", "first_click", "click"];
+  var paidMediums = ["paid_social"];
   var started = false;
   var memory = {}; // what the form fields are filled from
 
@@ -52,6 +57,7 @@
       var value = (params.get(name) || "").trim().slice(0, 200);
       if (value && !/@|%40/.test(value)) touch[name] = value; // an email does not belong here
     });
+    if (paidMediums.indexOf((touch.utm_medium || "").toLowerCase()) < 0) delete touch.fbclid;
     if (!Object.keys(touch).length) return null;
     touch.at = new Date().toISOString();
     return touch;
@@ -71,8 +77,11 @@
     return TOUCHES.some(function (name) { return data[name] && same(CLICK_IDS, data[name], touch); });
   }
 
-  function start() {
+  function start(options) {
     started = true;
+    if (options && options.paidMediums) {
+      paidMediums = options.paidMediums.map(function (name) { return name.toLowerCase(); });
+    }
     var data = read();
     if (!Object.keys(data).length) data = memory; // the browser blocks storage
     var touch = touchFromUrl();

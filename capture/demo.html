@@ -6,6 +6,8 @@
   Serve this folder, then open the page as if you had clicked an ad:
     python3 -m http.server 8321 --bind 127.0.0.1 -d capture
     http://127.0.0.1:8321/demo.html?gclid=DEMO-gclid-0001&utm_source=google&utm_campaign=demo
+  An fbclid only counts with utm_medium=paid_social, because ordinary posts have one too:
+    http://127.0.0.1:8321/demo.html?fbclid=DEMO-fbclid-0001&utm_medium=paid_social&utm_campaign=demo
 -->
 <script src="attribution.js"></script>
 <h1>Click ID capture demo</h1>

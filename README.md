@@ -16,7 +16,7 @@ This repo has working code for each step: a small script for your website, a rep
 
 <img src="assets/click-to-revenue.jpg" alt="From ad click to closed deal: the link carries a click ID, hidden form fields pass it along, the CRM keeps the campaign on the lead and its deals, and won deals are matched with ad spend" width="100%">
 
-A **click ID** is a code the ad platform adds to the link when someone clicks your ad. Google uses `gclid`, `gbraid` or `wbraid`. Meta uses `fbclid`. **UTM tags** are labels you add yourself, such as the campaign name.
+A **click ID** is a code the ad platform adds to the link when someone clicks your ad. Google uses `gclid`, `gbraid` or `wbraid`. Meta uses `fbclid`, but Facebook also adds one to ordinary, unpaid links, so on its own it doesn't prove that someone clicked an ad. **UTM tags** are labels you add yourself, such as the campaign name.
 
 You need both. UTM tags tell *you* which campaign worked. The click ID tells *Google or Meta* which click it was.
 
@@ -81,16 +81,23 @@ Until `start()` runs, it doesn't read the click ID or save anything. If someone 
 
 | It keeps | What that means |
 |---|---|
-| `click` | The latest ad click. Use this one for credit and for sending results back |
-| `first_click` | The first ad click |
+| `click` | The latest Google or Meta ad click. Use this one for credit and for sending results back |
+| `first_click` | The first Google or Meta ad click |
 | `last` | The latest visit with a click ID or UTM tag. It may be your own newsletter, so don't use it for ad credit |
 | `first` | The first visit with a click ID or UTM tag |
 
 Each one holds the time, the click IDs and the five standard UTM tags. It doesn't save the page address. A UTM tag with an email address in it is dropped, but any other text is saved as it is, so never put personal data in a UTM tag.
 
-Each visit is kept for 90 days, because [Google only keeps a GCLID for 90 days](https://support.google.com/google-ads/answer/13321563?hl=en). Two visits are never mixed together. Reloading the page or reopening a saved ad link keeps the original click time. The exception is a click it no longer remembers, such as one from over 90 days ago, which looks new.
+Each visit is kept for 90 days, because [Google only keeps a GCLID for 90 days](https://support.google.com/google-ads/answer/13321563?hl=en). Two visits are never mixed together. Reloading the page or reopening a saved ad link keeps the original click time. There are two exceptions, where the old link looks like a new click: it's over 90 days old, or it's a middle click. If someone clicked three ads, only the first and the latest are remembered, so reopening the second one's link counts as new.
 
-**It only sees Google and Meta ads,** because it looks for their click IDs. For ads on other platforms, also send `last.utm_campaign` in a hidden field, and decide in your CRM which values are paid ads.
+**What counts as an ad click:**
+
+- **Google:** any visit with a `gclid`, `gbraid` or `wbraid`.
+- **Meta:** an `fbclid` **and** `utm_medium=paid_social`. Without that marker the `fbclid` isn't saved, so an ordinary Facebook post can't take credit from an ad. Every Meta ad needs the marker, as shown [below](#make-the-campaign-name-match-your-ad-spend). If your ads already use another word, pass it in: `AdAttribution.start({ paidMediums: ["paid_social", "your_word"] })`.
+
+This isn't perfect. If someone copies your ad's full link and shares it, visits from that copy look like ad clicks too.
+
+For ads on other platforms, also send `last.utm_campaign` in a hidden field, and decide in your CRM which values are paid ads.
 
 **Safari can forget sooner.** It deletes this kind of storage after [seven days of Safari use without a visit to your site](https://webkit.org/blog/10218/full-third-party-cookie-blocking-and-more/). Some slower buyers will lose their click ID, so plan for gaps.
 
@@ -110,6 +117,8 @@ Keep the click ID and campaign on the **lead**, and make sure they follow it to 
 
 We found no official Pipedrive page about a built-in click ID field. We didn't check other CRMs. Most let you add custom text fields, and that's all you need.
 
+**Don't treat a saved Facebook click ID as proof of an ad.** Check the campaign too. Meta's own page only describes `fbclid` for ad clicks, and we found no official page about unpaid links, so we take the careful route.
+
 **Also store** the click time, the ad consent answer, the date the lead was qualified and the deal's value. Click IDs are case sensitive, so never change them to lower case.
 
 ---
@@ -123,7 +132,7 @@ We found no official Pipedrive page about a built-in click ID field. We didn't c
 | **Google Ads** | `utm_source=google&utm_medium=cpc&utm_campaign={campaignid}` in the [final URL suffix](https://support.google.com/google-ads/answer/9054021?hl=en) ([what `{campaignid}` does](https://support.google.com/google-ads/answer/6305348?hl=en)) |
 | **Meta** | `utm_source=facebook&utm_medium=paid_social&utm_campaign={{campaign.id}}` in the [URL parameters](https://developers.facebook.com/documentation/ads-commerce/instagram/ads-api/guides/url-tags-for-tracking) |
 
-The ID then arrives in `last_campaign_id` and `first_campaign_id`. Put the same IDs in `campaigns.csv`, next to a name you can read. If a lead has an ID that isn't in that file, the report stops and tells you which line.
+The ID then arrives in `last_campaign_id` and `first_campaign_id`. Put the same IDs in `campaigns.csv`, next to a name you can read. If a lead has an ID that isn't in that file, it counts under "(no campaign)", and the report tells you how many there are and shows examples.
 
 If an ad click had no `utm_campaign`, the campaign stays blank and the lead counts under "(no campaign)". We don't guess.
 
@@ -149,7 +158,7 @@ If an ad click had no `utm_campaign`, the campaign stays blank and the lead coun
 | **Open deals** | Never counted as revenue or as won. They're shown in their own columns |
 | **Lost deals** | Count as zero revenue. The ad spend stays in |
 | **Lead** | One form submission. If the same person sends two forms, that's two leads |
-| **Which ad gets credit** | The last ad clicked. Add `--credit first` to credit the first one. A newsletter visit in between doesn't take the credit |
+| **Which ad gets credit** | The last Google or Meta ad click we could recognize. Add `--credit first` to credit the first one. A newsletter or an ordinary Facebook post doesn't take the credit |
 | **(no campaign)** | Leads we can't tie to a campaign: no ad was involved, or the campaign is unknown. They have no spend, so no cost |
 
 **Open deals make recent months look bad.** In the demo, November shows $0.33 of revenue per $1 of ads, but 95.8% of its deals are still open. Look at the open share before you cut a campaign.
@@ -231,6 +240,7 @@ Those two limits are the lesson. If you export once a quarter, most of your resu
 ### Choices we made
 
 - **Consent comes first.** An event is only built when `ad_consent` is `granted`. "Unknown" counts as no.
+- **The last ad's platform gets the result.** The lead's campaign decides. Without a known campaign, a Google click ID or a Meta lead ID is enough, but an `fbclid` isn't. Those leads are left out with a reason.
 - **Two events:** qualified lead and won deal. If your deals take longer than 90 days, Google suggests [uploading an earlier step](https://support.google.com/google-ads/answer/13321563?hl=en) that happens in time. A qualified lead is a good one.
 - **After 63 days we drop the email and phone** and send Google only the click ID. Google gives the two limits separately. Combining them this way is our reading.
 - **Unclear phone numbers are skipped,** not guessed. Without a plus, a number is only used if it could be a real US or Canadian one. A foreign number can still look like one by chance, so save every number with its plus and country code. If your leads aren't in the US or Canada, add `--country-code` with your own code, and numbers without a plus are left out.
@@ -268,7 +278,8 @@ This is general information, not legal advice.
 |---|---|---|
 | **Click ID is gone on the landing page** | A redirect dropped it | Pass the full query string through every redirect. Google says the GCLID [must reach the final page](https://support.google.com/google-ads/answer/3095550?hl=en). Test with `?gclid=test` |
 | **No `gclid` on any ad link** | Auto-tagging is off | [Turn it on](https://support.google.com/google-ads/answer/3095550?hl=en) in Google Ads account settings |
-| **The report says a campaign is missing** | The `utm_campaign` in the ad link isn't in `campaigns.csv` | Use the [platform's campaign ID](#make-the-campaign-name-match-your-ad-spend) in both |
+| **The report says "CHECK THIS"** | The `utm_campaign` in some ad links isn't in `campaigns.csv` | Use the [platform's campaign ID](#make-the-campaign-name-match-your-ad-spend) in both |
+| **Meta clicks are missing** | The ad link has no `utm_medium=paid_social` | Add it to every Meta ad, or tell the script [which word you use](#step-1-capture-the-click) |
 | **Hidden fields are empty in an embedded form** | The form is an iframe from another domain, so your page can't fill it | After `start()`, put the click in the iframe address: `frame.src = AdAttribution.addTo(frame.src, ["forms.example.com"])`. The form tool must be able to read it from there |
 | **Fields are empty on a pop-up form** | The form was added after the script ran | Call `AdAttribution.fill()` when it opens. It also fills on submit |
 | **Click ID is lost between `www` and `app`** | Browser storage isn't shared between subdomains | Use `addTo()` on the links between them |
@@ -312,7 +323,7 @@ They count different things. Each platform credits its own ads, uses its own tim
 
 ## How we tested this
 
-- **56 automated tests pass:** 17 for the website script, 13 for the report and 26 for the send-back files. One follows a lead from the form fields on this page all the way into the report. We ran the Python tests on 3.10, 3.12 and 3.14.
+- **63 automated tests pass:** 20 for the website script, 15 for the report and 28 for the send-back files. One follows a lead from the form fields on this page all the way into the report and the files for Google and Meta. We ran the Python tests on 3.10, 3.12 and 3.14.
 - **The report totals are checked twice,** once in SQL and once in plain Python. We also broke a query on purpose, and the tests caught it.
 - **Cleaning and hashing match the official examples** that Google and Meta publish for email and phone.
 - **We tried the website script in Chrome,** including giving consent and withdrawing it in one tab while another was open. We didn't test Safari, Firefox or any form tool.
